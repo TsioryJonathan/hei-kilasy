@@ -111,3 +111,88 @@ It is called by `SubmissionController.grade()` and `get()`, `GradeReport` and `C
 **What I take away**: the risk was never the formula, it was the same rule living in 4 places with 3 roundings. The "same grade everywhere" criterion was already false before the penalty.
 
 **Bad practices noticed, out of scope, not fixed**: email sent after the DB write with no error handling (a mail failure returns a 500 although the grade is saved); `SELECT max(id)` after inserts; unchecked casts of body fields; `LocalDateTime.now()` depends on the server timezone; CSV does not escape `;`.
+
+---
+---
+
+# AI Journal — C2: SMS notification
+
+Tool used: Claude Code (Claude Opus 5.5).
+
+---
+
+## Exchange 1 — Analysing the request before coding
+
+**Request**: analyse the C2 brief with the AI before changing anything.
+
+**Proposal**: the AI read `SubmissionController.grade()` and noted:
+- the student's phone number is already read (`st.phone` in the `SELECT`) but never used;
+- `phone` is nullable in the schema, although every demo student has one;
+- the grade is saved before the email is sent, with no transaction and no error handling: if a notification throws, the teacher gets a 500 although the grade is saved. So the SMS must be wrapped in a `try/catch`, placed after the email, so an SMS failure never blocks the grade (criterion 2);
+- criterion 3 ("changing provider must not require changing the grading code") cannot be met with a `println` inside `grade()`: `grade()` must call something dedicated to sending SMS.
+
+Two critical decisions were put to me: (1) the shape of the SMS code (inline `println` / one concrete class / interface + log implementation, the AI recommending the interface), and (2) the format of the grade in the SMS (the brief shows `14,4/20` with a comma, the existing email shows `14.4/20` with a point; the AI recommended the comma).
+
+Defaults proposed: SMS sent right after the email inside a `try/catch` that logs and continues; the SMS carries the penalized grade; no phone number means no SMS and a log line (not an error); a regrade sends a new SMS like it sends a new email; a real logger; failure test by temporarily making the sender throw, then checking the response (200), `GET /submissions/{id}` and the email.
+
+**Decision**: analysis noted, decisions 1 and 2 still open. Nothing coded.
+
+**Why**: the hard part of C2 is not writing a log line, it is meeting criteria 2 and 3 in code where everything lives in the controller.
+
+**Verification**: reading `SubmissionController.java`, `schema.sql` and `data.sql`. No code was run.
+
+---
+
+## Exchange 2 — Design decisions before coding
+
+**Request**: decide the two critical points of exchange 1.
+
+**Proposal**: (1) shape of the SMS code: a `println` in `grade()` (fails criterion 3), one concrete class, or an interface `SmsSender` plus an implementation `LogSmsSender` (recommended by the AI: it costs two small files, but it is what criterion 3 really asks for, and the brief forbids a rewrite, not a new file). (2) grade format in the SMS: comma (the client's example) or point (the existing email).
+
+**Decision**: (1) **interface + log implementation**: the real provider will replace the stub, and today the implementation is just a log line. (2) **comma**, to match the client's example (and the CSV).
+
+**Why**: `grade()` only depends on the `SmsSender` interface, so changing provider means writing another implementation, not touching the grading.
+
+**Verification**: none yet, nothing coded.
+
+---
+
+## Exchange 3 — Implementation and verification
+
+**Request**: implement the decisions and test the three criteria.
+
+**Proposal**:
+- `SmsSender.java` (new): interface `send(phone, text)`; a failure is signalled by an exception.
+- `LogSmsSender.java` (new): `@Component` that writes `[SMS] phone : text` in the logs.
+- `SubmissionController.grade()`: injects `SmsSender` and, right after the email, sends `Votre note pour « title » est disponible : 14,4/20.` with the penalized grade. The call is in a `try/catch` that logs the error and carries on, and nothing is sent (with a log line) when the student has no phone number, because the column is nullable.
+
+**Decision**: kept. The `try/catch` is in `grade()` and not in the sender: the sender reports failures by throwing, and the grading decides that the grade stays published, whatever the provider.
+
+**Why**: the grade is saved before the notifications, so without the `try/catch` an SMS failure would return a 500 to the teacher although the grade is saved.
+
+**Verification** (`docker compose up -d`, `mvn spring-boot:run`, curl, logs, Mailpit):
+- **Criterion 1**: `PUT /submissions/2/grade {"points":16}` (Bob, 1 day late) → logs: `[SMS] +261 34 00 000 02 : Votre note pour « Tri à bulles » est disponible : 14,4/20.`; the email also arrives in Mailpit (14.4/20, as before).
+- **Criterion 2**: I temporarily made `LogSmsSender.send()` throw `RuntimeException("fournisseur SMS indisponible")`, then `PUT {"points":12}` → HTTP 200, `GET /submissions/2` gives `"grade":10.8`, the email arrives, and the log shows `Échec de l'envoi du SMS à +261 34 00 000 02 : fournisseur SMS indisponible`. The exception was removed afterwards (the sender logs again, checked with a new grading).
+- **Criterion 3**: by reading: `grade()` only calls the `SmsSender` interface.
+- **No phone**: `phone` set to NULL for Clara, then `PUT /submissions/8/grade` → HTTP 200, log `Pas de SMS pour clara@etu.kilasy.test : aucun numéro de téléphone`.
+- Not tested: the 500 that would happen without the `try/catch` (checked by reading, not by running it).
+- Demo data reset afterwards with `docker compose down`.
+
+---
+
+## Summary
+
+**Files changed**:
+- `src/main/java/hei/school/SmsSender.java` (new): the interface the grading depends on.
+- `src/main/java/hei/school/LogSmsSender.java` (new): the simulated provider, a log line.
+- `src/main/java/hei/school/SubmissionController.java`: SMS sent after the email in `grade()`, with `try/catch` and the no-phone case.
+- `AI-JOURNAL.md`: this section.
+
+**What the AI proposed and what I kept**: interface + implementation (kept), comma in the SMS (kept), `try/catch` after the email (kept), a real logger instead of `System.out` for the new code (kept), no SMS without phone number (kept). Nothing was dropped.
+
+**What I take away**: criterion 3 forces a structure the code did not have, so a small abstraction is needed even for a stub. Criterion 2 only holds because of the `try/catch`.
+
+**Bad practices noticed, out of scope, not fixed**:
+- the email has the problem the `try/catch` solves for the SMS: if sending it fails, the teacher gets a 500 although the grade is saved, and the SMS is not sent either;
+- no transaction: the grade is saved before the notifications, so nothing keeps things consistent if one step fails;
+- the grade is written with a point in the email and a comma in the SMS.
