@@ -2,6 +2,7 @@ package hei.school;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.sql.Date;
 import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -66,9 +67,28 @@ public class SubmissionController {
             return ResponseEntity.status(409).body(Map.of("error", "Cet étudiant a déjà soumis cet exercice"));
         }
 
-        LocalDate deadline = ((java.sql.Date) exercises.get(0).get("deadline")).toLocalDate();
+        Date deadlineDate = (Date) exercises.get(0).get("deadline");
+        LocalDate deadline = deadlineDate == null ? null : deadlineDate.toLocalDate();
         LocalDateTime now = LocalDateTime.now();
-        boolean late = now.toLocalDate().isAfter(deadline);
+
+        // a timed exercise must have been opened, and the duration must not be over
+        Integer durationMinutes = (Integer) exercises.get(0).get("duration_minutes");
+        if (durationMinutes != null) {
+            List<Timestamp> starts = jdbcTemplate.queryForList(
+                    "SELECT started_at FROM exercise_start WHERE exercise_id = ? AND student_id = ?", Timestamp.class,
+                    id, studentId);
+            if (starts.isEmpty()) {
+                return ResponseEntity.status(422).body(Map.of("error", "Exercice minuté : il faut d'abord l'ouvrir (POST /exercises/"
+                        + id + "/start) avant de soumettre"));
+            }
+            LocalDateTime endsAt = starts.get(0).toLocalDateTime().plusMinutes(durationMinutes);
+            if (now.isAfter(endsAt)) {
+                return ResponseEntity.status(422).body(Map.of("error", "Temps écoulé : la durée de " + durationMinutes
+                        + " minute(s) s'est terminée le " + endsAt.withNano(0).toString().replace('T', ' ')
+                        + ", la soumission est refusée"));
+            }
+        }
+        boolean late = LatePenalty.isLate(deadline, now);
 
         jdbcTemplate.update(
                 "INSERT INTO submission (exercise_id, student_id, content, repo_url, submitted_at) VALUES (?, ?, ?, ?, ?)",
@@ -92,7 +112,8 @@ public class SubmissionController {
             return ResponseEntity.status(404).body(Map.of("error", "Soumission introuvable"));
         }
         Map<String, Object> row = rows.get(0);
-        LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
+        Date deadlineDate = (Date) row.get("deadline");
+        LocalDate deadline = deadlineDate == null ? null : deadlineDate.toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
 
         Map<String, Object> result = new HashMap<>();
@@ -102,7 +123,7 @@ public class SubmissionController {
         result.put("content", row.get("content"));
         result.put("repoUrl", row.get("repo_url"));
         result.put("submittedAt", submittedAt);
-        result.put("late", submittedAt.toLocalDate().isAfter(deadline));
+        result.put("late", LatePenalty.isLate(deadline, submittedAt));
         result.put("penaltyPercent", LatePenalty.percent(deadline, submittedAt));
         if (row.get("raw_points") != null) {
             BigDecimal raw = (BigDecimal) row.get("raw_points");
@@ -143,9 +164,10 @@ public class SubmissionController {
         jdbcTemplate.update("UPDATE submission SET raw_points = ?, feedback = ?, graded_at = now() WHERE id = ?",
                 storedPoints, feedback, id);
 
-        LocalDate deadline = ((java.sql.Date) row.get("deadline")).toLocalDate();
+        Date deadlineDate = (Date) row.get("deadline");
+        LocalDate deadline = deadlineDate == null ? null : deadlineDate.toLocalDate();
         LocalDateTime submittedAt = ((Timestamp) row.get("submitted_at")).toLocalDateTime();
-        boolean late = submittedAt.toLocalDate().isAfter(deadline);
+        boolean late = LatePenalty.isLate(deadline, submittedAt);
 
         // grade out of 20, late penalty included
         BigDecimal maxPoints = (BigDecimal) row.get("max_points");

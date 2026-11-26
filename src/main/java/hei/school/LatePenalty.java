@@ -20,8 +20,16 @@ public final class LatePenalty {
     private LatePenalty() {
     }
 
-    /** Started days of delay: 0 on or before the deadline day. */
+    /** True when submitted after the deadline day. An exercise without deadline is never late. */
+    public static boolean isLate(LocalDate deadline, LocalDateTime submittedAt) {
+        return deadline != null && submittedAt.toLocalDate().isAfter(deadline);
+    }
+
+    /** Started days of delay: 0 on or before the deadline day, or without deadline. */
     public static long daysLate(LocalDate deadline, LocalDateTime submittedAt) {
+        if (deadline == null) {
+            return 0;
+        }
         return Math.max(0, ChronoUnit.DAYS.between(deadline, submittedAt.toLocalDate()));
     }
 

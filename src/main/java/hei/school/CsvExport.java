@@ -33,10 +33,11 @@ public class CsvExport {
         csv.append("reference;etudiant;email;promotion;exercice;echeance;soumis_le;en_retard;note_sur_20\n");
         for (Map<String, Object> row : rows) {
             String note = "";
+            Date deadlineDate = (Date) row.get("deadline");
             if (row.get("raw_points") != null) {
                 BigDecimal grade = LatePenalty.grade((BigDecimal) row.get("raw_points"),
                         (BigDecimal) row.get("max_points"),
-                        ((Date) row.get("deadline")).toLocalDate(),
+                        deadlineDate == null ? null : deadlineDate.toLocalDate(),
                         ((Timestamp) row.get("submitted_at")).toLocalDateTime());
                 note = grade.toPlainString().replace('.', ',');
             }
@@ -45,7 +46,7 @@ public class CsvExport {
                     .append(row.get("email")).append(';')
                     .append(row.get("cohort")).append(';')
                     .append(row.get("title")).append(';')
-                    .append(row.get("deadline")).append(';')
+                    .append(deadlineDate == null ? "" : deadlineDate).append(';')
                     .append(row.get("submitted_at")).append(';')
                     .append(Boolean.TRUE.equals(row.get("late")) ? "oui" : "non").append(';')
                     .append(note).append('\n');

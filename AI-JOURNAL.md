@@ -196,3 +196,103 @@ Defaults proposed: SMS sent right after the email inside a `try/catch` that logs
 - the email has the problem the `try/catch` solves for the SMS: if sending it fails, the teacher gets a 500 although the grade is saved, and the SMS is not sent either;
 - no transaction: the grade is saved before the notifications, so nothing keeps things consistent if one step fails;
 - the grade is written with a point in the email and a comma in the SMS.
+
+---
+---
+
+# AI Journal — C3: timed exercises
+
+Tool used: Claude Code (Claude Opus 5.5).
+
+---
+
+## Exchange 1 — Analysing the request before coding
+
+**Request**: analyse the C3 brief with the AI before changing anything.
+
+**Proposal**: the AI checked that C2 was pushed, then listed every place that touches the deadline: `ExerciseController` (list, detail, create validation, insert, response), `SubmissionController` (`submit()`, `get()`, `grade()`), `GradeReport`, `CsvExport` (SQL and row reading), `Exercise.java`, `LatePenalty.java` and `schema.sql`: 6 Java files plus the schema.
+
+The trap is "in addition to **or instead of** its deadline": `deadline` is `NOT NULL` and all the code assumes it exists, so a timed exercise without a deadline would crash all of them with a `NullPointerException`. The new feature is small, the null deadline is what spreads the change.
+
+Critical decisions put to me: (1) where to store the start time (not in `submission`, which does not exist yet at opening time: a new table `exercise_start` with `UNIQUE(exercise_id, student_id)`, which needs `docker compose down` / `up -d`); (2) a second `POST /start` keeps the original start time instead of restarting the clock; (3) submitting a timed exercise without opening it is refused (422); (4) how to make the deadline optional (nullable column, a `CHECK` that deadline or duration exists, `LatePenalty` returning 0 without a deadline, null handling in each caller).
+
+Defaults proposed: no tolerance on the duration; both clocks from Java `LocalDateTime.now()`; opening after the deadline is allowed and the C1 penalty applies; `start` gives 422 on a non-timed exercise, 404 on unknown exercise/student, 409 if already submitted; transcript keys (`durationMinutes`, `startedAt`, `timeUsed`) only for timed exercises, status `EN COURS` / `NON RENDU`; no new CSV column; criterion 3 proved by saving all GET responses before and diffing after, hiding `durationMinutes` when null.
+
+**Decision**: analysis noted, decisions 1 to 4 still open. Nothing coded.
+
+**Why**: as in C1, the difficulty is not the new feature but all the existing code that assumes a deadline always exists.
+
+**Verification**: `git status` (C2 pushed) and a search for every use of `deadline` in the source. No code was run.
+
+---
+## Exchange 2 — Design decisions before coding
+
+**Request**: decide the four critical points of exchange 1.
+
+**Proposal**: see exchange 1 (new table `exercise_start`; a second `start` keeps the first start time; submitting without opening is refused; optional deadline handled in `LatePenalty` and each caller), plus the defaults listed there.
+
+**Decision**: all four decisions and all the defaults accepted as proposed.
+
+**Why**: without a unique start time per student the countdown could be restarted for unlimited time; refusing a submission with no start time is the only way to enforce the duration; and C1's single helper means the "no deadline" rule is written once.
+
+**Verification**: none yet, nothing coded. Before coding, the AI saved the responses of all 26 existing GET requests (exercises, students, submissions, transcripts, CSV) to prove criterion 3 afterwards.
+
+---
+
+## Exchange 3 — Implementation and verification
+
+**Request**: implement the decisions and test the five criteria.
+
+**Proposal**:
+- `schema.sql`: `deadline` nullable, `duration_minutes` (`CHECK > 0`), a `CHECK` that deadline or duration exists, and the table `exercise_start`.
+- `Exercise.java`: field `durationMinutes`, hidden from the JSON when null (`@JsonInclude`) so existing exercises stay identical.
+- `ExerciseController.java`: list/detail read a null deadline and the duration; `create()` accepts `durationMinutes` (positive integer, else 400) and requires a deadline or a duration; new `POST /exercises/{id}/start` (`INSERT … ON CONFLICT DO NOTHING`, 201 the first time and 200 with the same start time afterwards; 422 not timed, 404, 409 already submitted).
+- `SubmissionController.java`: `submit()` refuses with 422 when the exercise was not opened or the duration is over; a null deadline is handled in `submit()`, `get()` and `grade()`.
+- `LatePenalty.java`: `isLate()` and a null-safe `daysLate()`: no deadline means never late.
+- `GradeReport.java`: `durationMinutes` and `startedAt` for timed exercises, `timeUsed` once submitted, status `EN COURS` / `NON RENDU`.
+- `CsvExport.java`: empty `echeance` cell without deadline.
+
+**Review remark from me**: the AI had used inline fully qualified names (`java.sql.Date` in the middle of methods). I asked for imports at the top of the file. Fixed in `ExerciseController` and `SubmissionController` (some of those were already in the code before C3).
+
+**Decision**: kept. The error message of `create()` without deadline changed to "L'échéance (format AAAA-MM-JJ) ou la durée en minutes est obligatoire", because a duration is now an alternative.
+
+**Why**: these are the minimal changes for the five criteria without reorganising the code.
+
+**Verification** (`docker compose down` / `up -d` because `schema.sql` changed, `mvn spring-boot:run`, curl, psql):
+- **Criterion 3**: the 26 GET responses saved before the change and after it are **identical** (`diff -r`), including exercises, transcripts and CSV.
+- **Criterion 1**: duration only (201, `deadline: null`), both (201), deadline only (201); neither, `"abc"`, `0` and `2.5` give 400. A direct SQL insert without deadline or duration is rejected by the `CHECK`.
+- **`start`**: not timed 422, unknown exercise or student 404, no `studentId` 400, first call 201, second call 200 with the same `startedAt`, after a submission 409.
+- **Criterion 2**: submitting without opening gives 422 "il faut d'abord l'ouvrir"; after moving Bob's start back by 31 minutes (psql) on a 30 minute exercise, submitting gives 422 "Temps écoulé : la durée de 30 minute(s) s'est terminée le …".
+- **Criterion 4**: "Partiel minute" (60 min + deadline moved to 2 days ago): Clara opens it and submits within the duration, `late: true`; graded 20/20 → `penaltyPercent: 20`, `grade: 16.0`. The C1 penalty still applies.
+- **Criterion 5**: transcript: Clara `timeUsed: "0 min 3 s"`; David (no-deadline exercise) `timeUsed` and grade 14.0; Felix (opened, 30 min not over) `EN COURS`; Emma (opened 40 minutes ago) `NON RENDU`.
+- A no-deadline submission can be graded without penalty, and the CSV shows an empty `echeance` for it.
+- Demo data reset afterwards with `docker compose down`.
+
+---
+
+## Summary
+
+**Files changed**:
+- `src/main/resources/schema.sql`: optional deadline, `duration_minutes`, the two `CHECK`s, table `exercise_start`.
+- `src/main/java/hei/school/Exercise.java`: `durationMinutes`.
+- `src/main/java/hei/school/ExerciseController.java`: read with null deadline, create with duration, `POST /exercises/{id}/start`.
+- `src/main/java/hei/school/SubmissionController.java`: 422 checks in `submit()`, null deadline in `submit()`, `get()`, `grade()`.
+- `src/main/java/hei/school/LatePenalty.java`: `isLate()`, null-safe `daysLate()`.
+- `src/main/java/hei/school/GradeReport.java`: time used, `EN COURS`, null deadline.
+- `src/main/java/hei/school/CsvExport.java`: null deadline.
+- `AI-JOURNAL.md`: this section.
+
+**What the AI proposed and what I kept**: all four decisions and defaults were kept. The only thing I corrected was the style of the imports.
+
+**Where the AI helped**: finding all the places that assume a deadline before coding, and the before/after diff of 26 responses to prove criterion 3.
+
+**What I take away**:
+- One sentence of the brief ("or instead of its deadline") touched 6 Java files plus the schema, because all the code assumed a deadline always exists. About 20 lines read it.
+- Thanks to C1, the "no deadline" rule is written once in `LatePenalty`, but each caller still has to read a nullable date: the same 4 lines are repeated in 5 places.
+- The `deadline` value is read as `(Date) row.get("deadline")` in many places, with unchecked casts.
+
+**Bad practices noticed, out of scope, not fixed**:
+- Anyone can start another student's countdown, since there is no authentication.
+- `start` duplicates the exercise/student lookup of `submit()`.
+- `SELECT max(id)` after inserts, and the "already submitted" check is not atomic.
+- `timeUsed` only appears for a submitted exercise.
